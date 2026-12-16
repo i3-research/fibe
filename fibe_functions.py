@@ -42,9 +42,12 @@ import json
 import inspect
 import platform
 import warnings
+import hashlib
+from sklearn.base import clone
 from data_curation import data_curation, log_files_generator          # FIBE 1.0 curation, used only with legacy_mode=True
 from fibe_curation import curate, parse_numeric, _normalise_missing, TRUE_VALUES, DEFAULT_MISSING_VALUES
 from fibe_preprocessing import make_preprocessor, wrap_model, INFOLD_DEFAULTS
+from fibe_model import FibeModel, CurationSpec, load_model, training_ranges
 from datetime import datetime
 import math
 import sklearn
@@ -134,7 +137,8 @@ def apply_curation(df, result):
     missing_tokens = {str(v).strip().lower() for v in (result.settings.get('missing_values') or ())}
     st = result.settings
     out = {}
-    for col in result.data.columns:
+    columns = result.columns if hasattr(result, 'columns') and not hasattr(result, 'data') else result.data.columns
+    for col in columns:
         if col not in df.columns:
             raise ValueError(f"additional inference cohort has no column '{col}' (needed after data curation)")
         raw = _normalise_missing(df[col].copy(), missing_tokens)
@@ -227,6 +231,11 @@ def _summary_metrics(task_type, actual, predicted, probs=None):
 
 def _write_run_log(log_dir, record):
     os.makedirs(log_dir, exist_ok=True)
+    for key, name in (('_predictions', 'predictions.csv'), ('_fold_scores', 'fold_scores.csv')):
+        t = record.pop(key, None)
+        if isinstance(t, pd.DataFrame):
+            t.to_csv(os.path.join(log_dir, name), index=False)
+    record['files'] = sorted(os.listdir(log_dir)) + ['fibe_run_log.txt', 'fibe_run_log.json']
     with open(os.path.join(log_dir, 'fibe_run_log.json'), 'w') as f:
         json.dump(_jsonable(record), f, indent=2)
     lines = []
@@ -248,6 +257,7 @@ def _write_run_log(log_dir, record):
     lines.append('\nParameters (defaults filled in)')
     for k, v in record['parameters'].items():
         lines.append(f'  {k:<20}: {v}')
+    lines.append(f"\nFiles in this folder: {', '.join(sorted(set(record.get('files', []))))}")
     lines.append('\nPer-fold selected feature lists')
     for stage, lists in record['fold_feature_lists'].items():
         lines.append(f'  {stage}:')
@@ -270,6 +280,8 @@ def _write_run_log(log_dir, record):
     lines.append('Pooled out-of-fold metrics:')
     for k, v in record['summary_metrics'].items():
         lines.append(f'  {k:<18}: {v}')
+    if record.get('saved_model'):
+        lines.append(f"\nSaved model: {record['saved_model']['path']} (card: {os.path.basename(record['saved_model']['card'])})")
     if record.get('additional_inference_metrics'):
         lines.append('Additional inference cohort metrics:')
         for k, v in record['additional_inference_metrics'].items():
@@ -282,7 +294,7 @@ def _write_run_log(log_dir, record):
     with open(os.path.join(log_dir, 'fibe_run_log.txt'), 'w') as f:
         f.write('\n'.join(str(l) for l in lines) + '\n')
 
-def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns_names=None, task_type=None, probability=False, balance=False, model_name=None, metric=None, voting_strictness=None, nFold=None, maxIter=None, tolerance=None, maxFeatures=None, save_intermediate=False, output_dir=None, inference_data_df=None, inference_score_df=None, verbose=True, random_seed=99, legacy_mode=False, save_log=True, log_console=True, curation_options=None, preprocess_options=None, eval_seed=None):
+def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns_names=None, task_type=None, probability=False, balance=False, model_name=None, metric=None, voting_strictness=None, nFold=None, maxIter=None, tolerance=None, maxFeatures=None, save_intermediate=False, output_dir=None, inference_data_df=None, inference_score_df=None, verbose=True, random_seed=99, legacy_mode=False, save_log=True, log_console=True, curation_options=None, preprocess_options=None, eval_seed=None, save_model=True):
     '''
     feature_df: is the 2D feature matrix (supports DataFrame, Numpy Array, and List) with columns representing different features.
     score_df: is the 1D score vector as a column (supports DataFrame, Numpy Array, and List).
@@ -343,6 +355,12 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
             per-fold feature lists, votes, final features and metrics) to output_dir, or to ./fibe_runs/run_<timestamp>/ if
             output_dir is None.
     log_console: if True (default) and save_log is True, also copies everything printed during the run to fibe_console.log.
+    save_model: if True (default), fits the final feature set on all rows and saves model_final.joblib plus
+            model_final_card.txt in output_dir. The saved model keeps the in-fold imputation/scaling values and, with
+            data_cleaning=True, the coding of raw columns, so fibe_model.load_model(path).predict(new_raw_df) processes
+            new subjects exactly like the training cohort. It holds no patient rows.
+    Files always written with save_log: predictions.csv (subject, fold, actual, predicted, probability) and
+    fold_scores.csv (per-fold metrics of the final features on the eval_seed folds).
 
     The outputs are (in order):
     final_features: is the list of features if 'columns_names' was not 'None'. Otherwise column indexes of the selected features. 
@@ -368,7 +386,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     params['fixed_features'] = list(fixed_features.columns) if isinstance(fixed_features, pd.DataFrame) else fixed_features
     record = {'fibe_version': __version__, 'started': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
     log_dir = None
-    if save_log or save_intermediate:
+    if save_log or save_intermediate or save_model:
         log_dir = output_dir if output_dir is not None else os.path.join(os.getcwd(), 'fibe_runs', datetime.now().strftime('run_%Y%m%d_%H%M%S'))
         os.makedirs(log_dir, exist_ok=True)
         if output_dir is None:
@@ -380,7 +398,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     try:
         if log_dir is not None:
             print(f'FIBE {__version__}: run log folder: {log_dir}')
-        out = _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options, preprocess_options, eval_seed)
+        out = _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options, preprocess_options, eval_seed, save_model)
     finally:
         sys.stdout = old_stdout
         if console_fh is not None:
@@ -394,7 +412,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     return out
 
 
-def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options=None, preprocess_options=None, eval_seed=None):
+def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options=None, preprocess_options=None, eval_seed=None, save_model=True):
     
     # Full documentation: see fibe().
     
@@ -806,7 +824,8 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
                       'n_fixed_features': int(len(specialist_features.columns)) if len(specialist_features) != 0 else 0,
                       'candidate_features': list(map(str, feature_df.columns)),
                       'n_missing_values': int(feature_df.isna().sum().sum()),
-                      'notes': record.get('data_notes', [])}
+                      'notes': record.get('data_notes', []),
+                      'fingerprint_sha256': hashlib.sha256(pd.util.hash_pandas_object(pd.concat([feature_df, score_df.set_axis(['__target__'], axis=1)] + ([specialist_features] if len(specialist_features) != 0 else []), axis=1), index=False).values.tobytes()).hexdigest()[:16]}
     if task_type == 'classification':
         record['data']['class_counts'] = {str(k): int(v) for k, v in target.value_counts().sort_index().items()}
     else:
@@ -991,6 +1010,52 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
     else:
         final_features = core_features
     record['final_features'] = list(map(str, final_features))
+
+    # ---- predictions.csv / fold_scores.csv ----
+    probs = None
+    preds_flat = predicted_score[0] if probability == True else predicted_score
+    if probability == True:
+        probs = predicted_score[1]
+    subj = list(subjectList)
+    n_cv = len(subj)
+    fold_by_row = {}
+    for k, (_, test_idx) in enumerate(_split(_make_kfold(nFold, shuffle_flag, eval_seed, task_type, legacy_mode), feature_df, score_df)):
+        for i in test_idx:
+            fold_by_row[int(i)] = k + 1
+    rows = [int(str(x)[3:]) - 1 for x in subj]
+    pred_df = pd.DataFrame({'subject': subj, 'row': rows, 'fold': [fold_by_row[r] for r in rows],
+                            'actual': actual_score[:n_cv], 'predicted': list(preds_flat)[:n_cv]})
+    if probs is not None:
+        pred_df['probability'] = list(probs)[:n_cv]
+    record['_predictions'] = pred_df
+    fs = []
+    for k, grp in pred_df.groupby('fold'):
+        row = {'fold': int(k), 'n': int(len(grp)), metric: float(loss_estimation(metric, grp['actual'], grp['predicted']))}
+        row.update({m: v for m, v in _summary_metrics(task_type, grp['actual'].to_numpy(), grp['predicted'].to_numpy()).items()
+                    if m not in ('TP', 'FN', 'TN', 'FP')})
+        fs.append(row)
+    record['_fold_scores'] = pd.DataFrame(fs)
+
+    # ---- final model on all rows ----
+    if save_model and output_dir is not None:
+        X_all = pd.concat([specialist_features, feature_df[core_features]], axis=1) if len(specialist_features) != 0 else feature_df[core_features].copy()
+        y_all = score_df
+        if balance and not legacy_mode:
+            X_fit, y_fit = balanceData(X_all, score_df)
+        else:
+            X_fit, y_fit = X_all, y_all
+        est = {k: clone(v) for k, v in model.items()} if isinstance(model, dict) else clone(model)
+        for e in (est.values() if isinstance(est, dict) else [est]):
+            e.fit(X_fit, y_fit.values.ravel())
+        perf = dict(record['summary_metrics'])
+        fm = FibeModel(est, list(X_all.columns), task_type, record['resolved_parameters']['model_name'], probability,
+                       curation=CurationSpec(curation_result) if curation_result is not None else None,
+                       class_labels=list(_BINARY_LABELS) if _BINARY_LABELS is not None else (sorted(score_df.iloc[:, 0].unique().tolist()) if task_type == 'classification' else None),
+                       training_ranges=training_ranges(X_all), performance=perf, eval_seed=eval_seed, random_seed=random_seed,
+                       n_train=int(len(X_all)), balance=bool(balance and not legacy_mode), fibe_version=__version__)
+        path = fm.save(os.path.join(output_dir, 'model_final.joblib'))
+        record['saved_model'] = {'path': path, 'card': os.path.splitext(path)[0] + '_card.txt', 'features': list(map(str, X_all.columns))}
+        print(f"Final model (all {len(X_all)} rows) saved: {path}")
     record['feature_weights'] = dfw.to_string(index=False) if isinstance(dfw, pd.DataFrame) else (
         '\n'.join(f"Stage {i+1}:\n{d.to_string(index=False)}" for i, d in enumerate(dfw) if isinstance(d, pd.DataFrame)) if isinstance(dfw, list) else None)
 
