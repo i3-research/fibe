@@ -30,6 +30,9 @@ The algorithm and all voting methods are unchanged. `legacy_mode=True` reproduce
 - Rows without an outcome value are left out (logged). Infinite values become missing. Non-numeric features without `data_cleaning` give a clear error.
 - `legacy_mode=True` keeps the 1.0 `data_curation()`. Two crashes in its log writer are fixed: continuous imputations were logged with 3 fields instead of 4, and there was no CSV fallback without openpyxl. The curated data are unchanged.
 
+### Reported performance on a reshuffled partition
+- The final feature set is now scored on folds reshuffled with `eval_seed` (default `random_seed + 2000`), not on the outer folds that selected it. This applies to `validationPerformance`, the predictions and the run-log metrics. `eval_seed`, `random_seed` and the stage-2 seed are all written to the run log. Selection itself is unchanged. With `legacy_mode=True` the selection folds are reused, as in 1.0.
+
 ### Repeatability
 - 2-stage selection used `list(set(...))`, whose order changes between Python sessions (string hash seed) and changes stage-2 results. It is now order-preserving.
 - New `random_seed` argument (default 99, as before).
@@ -45,5 +48,5 @@ The algorithm and all voting methods are unchanged. `legacy_mode=True` reproduce
 - Not changed in this release: `fibe_training_only.py` and `fibe_mlp.py` (older variants, still carry the 1.0 issues).
 
 ### Known limitations (unchanged)
-- Reported fold scores use the same outer folds that selected the features, so they are optimistic. A nested estimate needs an extra outer loop.
+- Reshuffling the reporting folds does not remove selection optimism: every row was used to choose the features. On pure-noise data (8 seeds, true balanced accuracy 0.5) the reported balanced accuracy averaged 0.541 on the selection folds and 0.564 on reshuffled folds. An unbiased estimate needs nested evaluation, where features are selected without the rows they are scored on.
 - Ties in forward inclusion/backward elimination are broken by column order. Ties are common with Accuracy on small folds.

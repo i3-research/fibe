@@ -265,7 +265,8 @@ def _write_run_log(log_dir, record):
         for n in record['voting_notes']:
             lines.append(f'  - {n}')
     lines.append(f"\nFinal features ({len(record['final_features'])}): {record['final_features']}")
-    lines.append(f"\nCross-validated performance per fold ({record['parameters'].get('metric')}): {record['validation_performance']}")
+    p = record['parameters']
+    lines.append(f"\nCross-validated performance of the final features per fold ({p.get('metric')}), folds from eval_seed={p.get('eval_seed')} (selection random_seed={p.get('random_seed')}): {record['validation_performance']}")
     lines.append('Pooled out-of-fold metrics:')
     for k, v in record['summary_metrics'].items():
         lines.append(f'  {k:<18}: {v}')
@@ -273,11 +274,15 @@ def _write_run_log(log_dir, record):
         lines.append('Additional inference cohort metrics:')
         for k, v in record['additional_inference_metrics'].items():
             lines.append(f'  {k:<18}: {v}')
-    lines.append('\nNote: fold scores come from the same outer folds used for selection, so they are optimistic.')
+    if p.get('eval_seed') == p.get('random_seed'):
+        lines.append('\nNote: performance was reported on the same folds used for selection, so it is optimistic.')
+    else:
+        lines.append('\nNote: performance is reported on a reshuffled partition (eval_seed), not on the selection folds. All rows '
+                     'were still used during selection, so this is not a fully independent (nested) estimate.')
     with open(os.path.join(log_dir, 'fibe_run_log.txt'), 'w') as f:
         f.write('\n'.join(str(l) for l in lines) + '\n')
 
-def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns_names=None, task_type=None, probability=False, balance=False, model_name=None, metric=None, voting_strictness=None, nFold=None, maxIter=None, tolerance=None, maxFeatures=None, save_intermediate=False, output_dir=None, inference_data_df=None, inference_score_df=None, verbose=True, random_seed=99, legacy_mode=False, save_log=True, log_console=True, curation_options=None, preprocess_options=None):
+def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns_names=None, task_type=None, probability=False, balance=False, model_name=None, metric=None, voting_strictness=None, nFold=None, maxIter=None, tolerance=None, maxFeatures=None, save_intermediate=False, output_dir=None, inference_data_df=None, inference_score_df=None, verbose=True, random_seed=99, legacy_mode=False, save_log=True, log_console=True, curation_options=None, preprocess_options=None, eval_seed=None):
     '''
     feature_df: is the 2D feature matrix (supports DataFrame, Numpy Array, and List) with columns representing different features.
     score_df: is the 1D score vector as a column (supports DataFrame, Numpy Array, and List).
@@ -327,7 +332,11 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     inference_data_df: data for optional second inference cohort for prediction using the selected subset of features.
     inference_score_df: scores for optional second inference cohort for prediction using the selected subset of features.
     verbose: generates text for intermediate loss and selected feature list during iteration. The default is 'True'.
-    random_seed: seed for shuffling the cross-validation folds. Default 99 (the value FIBE has always used).
+    random_seed: seed for shuffling the cross-validation folds used for SELECTION. Default 99 (the value FIBE has always used).
+    eval_seed: seed for the folds used to REPORT performance of the final feature set (validationPerformance, predictions,
+            run-log metrics). Default random_seed + 2000, so the reported folds are a fresh partition, different from the
+            selection folds (stage 2 of 2-stage selection uses random_seed + 1000). Saved in the run log.
+            With legacy_mode=True the reported folds are the selection folds, as in FIBE 1.0.
     legacy_mode: if True, reproduces FIBE <= 1.0 behaviour for published results: plain (unstratified) KFold, validation
             folds balanced when balance=True, no feature scaling, and binaryROC maximised. Default False.
     save_log: if True (default), writes fibe_run_log.txt and fibe_run_log.json (all parameters, package versions, data shape,
@@ -371,7 +380,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     try:
         if log_dir is not None:
             print(f'FIBE {__version__}: run log folder: {log_dir}')
-        out = _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options, preprocess_options)
+        out = _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options, preprocess_options, eval_seed)
     finally:
         sys.stdout = old_stdout
         if console_fh is not None:
@@ -385,7 +394,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     return out
 
 
-def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options=None, preprocess_options=None):
+def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options=None, preprocess_options=None, eval_seed=None):
     
     # Full documentation: see fibe().
     
@@ -768,13 +777,22 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
     elif random_seed is None:
         random_seed = 99  #default
 
+    # Seed for the folds that REPORT performance: a fresh partition unless legacy_mode (1.0 reused the selection folds)
+    if legacy_mode:
+        eval_seed = random_seed
+    elif eval_seed is None:
+        eval_seed = None if random_seed is None else random_seed + 2000
+    if not legacy_mode and eval_seed == random_seed:
+        warnings.warn("eval_seed equals random_seed: performance is reported on the selection folds (optimistic).")
+
     lower_better = _lower_is_better(metric, task_type, legacy_mode)
 
     # ------------- record for the run log -------------
     record['resolved_parameters'] = {'task_type': task_type, 'model_name': model_name if model_name is not None else ('linearSVR' if task_type == 'regression' else 'linearSVC'),
                                      'metric': metric, 'metric_direction': 'lower is better' if lower_better else 'higher is better',
                                      'voting_strictness': voting_strictness, 'nFold': nFold, 'maxIter': maxIter, 'tolerance': tolerance,
-                                     'maxFeatures': maxFeatures, 'random_seed': random_seed, 'random_seed_stage2': (random_seed + 1000) if (random_seed is not None and voting_strictness.startswith('2-stage')) else None,
+                                     'maxFeatures': maxFeatures, 'random_seed': random_seed, 'eval_seed': eval_seed,
+                                     'performance_folds': ('same partition as selection (legacy)' if eval_seed == random_seed else f'reshuffled partition (eval_seed={eval_seed}), different from the selection folds'), 'random_seed_stage2': (random_seed + 1000) if (random_seed is not None and voting_strictness.startswith('2-stage')) else None,
                                      'cv_splitter': 'StratifiedKFold' if (task_type == 'classification' and not legacy_mode) else 'KFold',
                                      'infold_preprocessing': (f"impute {infold['continuous_impute']} (continuous) / mode (binary), scaling {infold['scaling']} (continuous only), "
                                                               f"indicators {infold['add_indicator']}; fitted on each training split") if scale_features else 'none',
@@ -947,7 +965,9 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
             raise RuntimeError("No features were selected in any fold.")
 
     core_features = list(final_features)
-    subjectList, actual_score, predicted_score, validationPerformance = inference(core_features, nFold, feature_df, score_df, shuffle_flag, random_seed, specialist_features, balance, model_name, model, metric, task_type, probability, legacy_mode=legacy_mode)
+    if verbose:
+        print(f"Reporting performance of the final features on folds reshuffled with eval_seed={eval_seed} (selection used random_seed={random_seed}).\n")
+    subjectList, actual_score, predicted_score, validationPerformance = inference(core_features, nFold, feature_df, score_df, shuffle_flag, eval_seed, specialist_features, balance, model_name, model, metric, task_type, probability, legacy_mode=legacy_mode)
     
     if probability == True:
         record['summary_metrics'] = _summary_metrics(task_type, actual_score, predicted_score[0], predicted_score[1])

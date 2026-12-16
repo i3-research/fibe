@@ -11,6 +11,7 @@ Version 1.1 keeps FIBE's original algorithm and voting methods and fixes known e
 - **Crash fixes:** `'best-fold'` voting, single-class folds with F1/binaryROC, consensus inference on an additional cohort, strict/loose/conditional voting with an additional cohort, `'AdaBoostSVC'` on scikit-learn ≥ 1.6, an empty vote, and backward elimination down to one feature. Fixed features are no longer added twice. 2-stage selection is now repeatable across Python sessions.
 - **New metrics:** `metric='balanced_accuracy'` (recommended for imbalanced outcomes) and `metric='RMSE'`.
 - **Data curation from FIBE 2:** `data_cleaning=True` now uses FIBE 2's `curate()`, with a full report of every decision. Missing values are imputed inside each training fold, not on the whole table, so features may contain missing values. Rows without an outcome are left out.
+- **Reported performance on reshuffled folds:** the final features are scored on a new partition (`eval_seed`), not the folds that chose them.
 - **Run log:** each run writes `fibe_run_log.txt` and `fibe_run_log.json` (all parameters with defaults filled in, package versions, data shape and class counts, every fold's feature list, vote counts, weights, final features, per-fold scores, and pooled accuracy, balanced accuracy, sensitivity, specificity, PPV, NPV, F1 and AUROC), plus `fibe_console.log`.
 - **`legacy_mode=True`** reproduces FIBE 1.0 results exactly. Use it to re-create published analyses. The original code is tagged `v1.0`.
 
@@ -114,7 +115,8 @@ final_features, subjectList, actualScore, predictedScore, validationPerformance,
 - **`log_console`** (bool, default=True): Also saves everything printed during the run to `fibe_console.log`.
 
 #### Reproducibility
-- **`random_seed`** (int, default=99): Seed for shuffling the cross-validation folds (stage 2 of 2-stage selection uses `random_seed + 1000`).
+- **`random_seed`** (int, default=99): Seed for the cross-validation folds used for selection (stage 2 of 2-stage selection uses `random_seed + 1000`).
+- **`eval_seed`** (int, default=`random_seed + 2000`): Seed for the reshuffled folds on which the final features' performance is reported. It is saved in the run log. Note that all rows were still used for selection, so this is not a nested (unbiased) estimate.
 - **`legacy_mode`** (bool, default=False): If True, reproduces FIBE 1.0 exactly: unstratified folds, validation folds balanced when `balance=True`, no scaling, and binaryROC maximised.
 
 ## Outputs
