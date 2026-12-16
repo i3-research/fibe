@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+# results and data never go to GitHub
+fibe_results/
+curated/
+pooled/
+*.xlsx
+*.csv
+!examples/*.csv
+!tests/*.csv
