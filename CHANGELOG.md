@@ -33,6 +33,14 @@ The algorithm and all voting methods are unchanged. `legacy_mode=True` reproduce
 ### Reported performance on a reshuffled partition
 - The final feature set is now scored on folds reshuffled with `eval_seed` (default `random_seed + 2000`), not on the outer folds that selected it. This applies to `validationPerformance`, the predictions and the run-log metrics. `eval_seed`, `random_seed` and the stage-2 seed are all written to the run log. Selection itself is unchanged. With `legacy_mode=True` the selection folds are reused, as in 1.0.
 
+### Saved model and run files
+- `save_model=True` (default) fits the final feature set on all rows and saves `model_final.joblib` and `model_final_card.txt`. The card lists the features, training ranges, cross-validated performance, seeds and versions. `fibe_model.load_model(path).predict(new_df)` takes raw columns when `data_cleaning=True` was used and codes them with the stored mappings. Missing values are filled with the training medians / modes, and out-of-range values are flagged. Probabilities are returned, and `threshold=` classifies by your own cut-off. On test data the saved model gives exactly the predictions `fibe()` made for the additional cohort (`tests/test_model.py`).
+- `predictions.csv` (subject, row, fold, actual, predicted, probability) and `fold_scores.csv` (all metrics per fold) are written with the run log. The log now also lists the folder's files and a data fingerprint (SHA-256 of features and outcome).
+
+### Documentation
+- README rewritten: contents list, install, quick start, how 1.1 works, voting methods with a worked example, parameter tables, returned values and saved files, prediction, reproducing 1.0, and 1.1 compared with FIBE 2. The original schematic `figure/figure_v2.png` stays at the top.
+- New diagrams `docs/fibe_workflow.svg` and `docs/fibe_voting.svg`, drawn by the scripts in `docs/figure_source/`. The voting example is computed with the package's own rules.
+
 ### Repeatability
 - 2-stage selection used `list(set(...))`, whose order changes between Python sessions (string hash seed) and changes stage-2 results. It is now order-preserving.
 - New `random_seed` argument (default 99, as before).
