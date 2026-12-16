@@ -115,7 +115,9 @@ folds, the same partitions FIBE reports performance on.
 | `fixed` | `k` features, chosen by you |
 
 The out-of-fold performance of the final set is computed on the same folds that selected it, so it is somewhat
-optimistic. For a paper, report the final set on new partitions or a held-out set (section 8).
+optimistic. `fibe()` therefore also scores it on `eval_repeats` new partitions (default 1, seed `random_seed + 2000`)
+and reports both in `summary.txt`. All rows were still used for selection, so for a paper use more repeats
+(`res.evaluate_resampled(n_repeats=20)`) or a held-out set (section 8).
 
 **Preprocessing without leakage.** Imputation (median for continuous, mode for binary features) and scaling
 (standard, continuous features only) are fitted on the training rows of every split, at every level, and only
