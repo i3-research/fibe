@@ -35,7 +35,6 @@ from sklearn.svm import SVR, SVC
 from sklearn.ensemble import AdaBoostRegressor, AdaBoostClassifier
 from sklearn.utils import resample
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 from sklearn.calibration import CalibratedClassifierCV
 import os
 import sys
@@ -43,7 +42,9 @@ import json
 import inspect
 import platform
 import warnings
-from data_curation import data_curation, log_files_generator
+from data_curation import data_curation, log_files_generator          # FIBE 1.0 curation, used only with legacy_mode=True
+from fibe_curation import curate, parse_numeric, _normalise_missing, TRUE_VALUES, DEFAULT_MISSING_VALUES
+from fibe_preprocessing import make_preprocessor, wrap_model, INFOLD_DEFAULTS
 from datetime import datetime
 import math
 import sklearn
@@ -111,15 +112,6 @@ def _prepare_fold(df_feature, df_score, df_val_feature, df_val_score, spec_train
     return df_feature, df_score, df_val_feature, df_val_score
 
 
-def _scaled(model, scale):
-    '''Wraps a model (or each model of a consensus dict) with a StandardScaler fitted inside each fold.'''
-    if not scale:
-        return model
-    if isinstance(model, dict):
-        return {k: _scaled(v, scale) for k, v in model.items()}
-    return Pipeline([('scaler', StandardScaler()), ('model', model)])
-
-
 def _prob_svc(**kwargs):
     '''SVC with probability outputs. SVC(probability=True) is deprecated from scikit-learn 1.9.'''
     if _sk_minor >= (1, 9):
@@ -134,6 +126,34 @@ def _adaboost_svc():
     if 'algorithm' in params and _sk_minor < (1, 6):
         kw['algorithm'] = 'SAMME'
     return AdaBoostClassifier(**kw)
+
+
+def apply_curation(df, result):
+    """Codes another cohort (e.g. the additional inference cohort) exactly as `result` (a CurationResult from the
+    discovery cohort) coded it: same columns, same label codes, same number reading. Nothing is learned from `df`."""
+    missing_tokens = {str(v).strip().lower() for v in (result.settings.get('missing_values') or ())}
+    st = result.settings
+    out = {}
+    for col in result.data.columns:
+        if col not in df.columns:
+            raise ValueError(f"additional inference cohort has no column '{col}' (needed after data curation)")
+        raw = _normalise_missing(df[col].copy(), missing_tokens)
+        m = result.mappings.get(col)
+        if m is not None and set(m) == {'yes/true', 'no/false'}:
+            low = raw.map(lambda v: v if pd.isna(v) else str(v).strip().lower())
+            out[col] = low.map(lambda v: np.nan if pd.isna(v) else (1.0 if v in TRUE_VALUES else 0.0 if v in ('false', 'no', 'n') else np.nan))
+        elif m is not None:
+            text = raw.map(lambda v: v if pd.isna(v) else str(v).strip())
+            if 'Other' in m:   # discovery pooled rare levels into 'Other'
+                text = text.map(lambda v: v if pd.isna(v) or v in m else 'Other')
+            out[col] = text.map(lambda v: m.get(v, np.nan) if not pd.isna(v) else np.nan).astype(float)
+        else:
+            num, _, _ = parse_numeric(raw, st.get('numeric_share', 0.9), st.get('decimal', 'auto'), st.get('censored', 'limit'))
+            if num is None:
+                raise ValueError(f"additional inference cohort: column '{col}' could not be read as numbers")
+            codes = st.get('numeric_missing_codes')
+            out[col] = num.where(~num.isin(codes)) if codes else num
+    return pd.DataFrame(out, index=df.index)
 
 
 def _ordered_unique(items):
@@ -220,6 +240,11 @@ def _write_run_log(log_dir, record):
     lines.append('\nData')
     for k, v in record['data'].items():
         lines.append(f'  {k:<20}: {v}')
+    if record.get('curation'):
+        lines.append('\nData curation (FIBE 2 curate)')
+        lines += ['  ' + l for l in record['curation']['summary'].split('\n')]
+        if record['curation'].get('files'):
+            lines.append(f"  files: {record['curation']['files']}")
     lines.append('\nParameters (defaults filled in)')
     for k, v in record['parameters'].items():
         lines.append(f'  {k:<20}: {v}')
@@ -252,11 +277,21 @@ def _write_run_log(log_dir, record):
     with open(os.path.join(log_dir, 'fibe_run_log.txt'), 'w') as f:
         f.write('\n'.join(str(l) for l in lines) + '\n')
 
-def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns_names=None, task_type=None, probability=False, balance=False, model_name=None, metric=None, voting_strictness=None, nFold=None, maxIter=None, tolerance=None, maxFeatures=None, save_intermediate=False, output_dir=None, inference_data_df=None, inference_score_df=None, verbose=True, random_seed=99, legacy_mode=False, save_log=True, log_console=True):
+def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns_names=None, task_type=None, probability=False, balance=False, model_name=None, metric=None, voting_strictness=None, nFold=None, maxIter=None, tolerance=None, maxFeatures=None, save_intermediate=False, output_dir=None, inference_data_df=None, inference_score_df=None, verbose=True, random_seed=99, legacy_mode=False, save_log=True, log_console=True, curation_options=None, preprocess_options=None):
     '''
     feature_df: is the 2D feature matrix (supports DataFrame, Numpy Array, and List) with columns representing different features.
     score_df: is the 1D score vector as a column (supports DataFrame, Numpy Array, and List).
-    data_cleaning: if True, cleans the data including dropping invalid and imbalanced features, mapping categories to numeric values, imputing data with median/mean values.
+    data_cleaning: if True, curates the feature table before selection with the FIBE 2 curation (fibe_curation.curate):
+            text codes, 'unknown'/yes-no values and categories become numbers; features with > 40% missing values, binary
+            features with majority/minority >= 10, constant, date, free-text and duplicate columns are dropped. Every
+            decision is saved in curation_report.csv / curation_mappings.csv (output_dir). No imputation happens here:
+            missing values are imputed inside each training fold. Fixed features (given by name) are never dropped.
+            With legacy_mode=True the FIBE 1.0 data_curation() is used instead (it imputes on the whole table).
+    curation_options: dict of extra arguments for curate() when data_cleaning=True, e.g. {'drop_features': ['studyID'],
+            'max_missing': 0.3, 'category_maps': {...}, 'combine_columns': {...}}. See fibe_curation.curate.
+    preprocess_options: dict of in-fold preprocessing options: 'continuous_impute' ('median' | 'mean'), 'scaling'
+            ('standard' | 'minmax' | None), 'add_indicator' (bool). Default: median/mode imputation and standard scaling
+            of continuous features, fitted on each training split only. Binary features are mode-imputed and not scaled.
     fixed_features: Predefined features that must stay in the feature set and the FIBE algorithm does not add or remove those. 
             Must be either a List of names to select from 'feature_df', or DataFrame of features added separately to 'feature_df.'
     columns_names: contain the names of the features. The algorithm returns the names of the selected features from this list. 
@@ -336,7 +371,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     try:
         if log_dir is not None:
             print(f'FIBE {__version__}: run log folder: {log_dir}')
-        out = _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record)
+        out = _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options, preprocess_options)
     finally:
         sys.stdout = old_stdout
         if console_fh is not None:
@@ -350,7 +385,7 @@ def fibe(feature_df, score_df, data_cleaning=False, fixed_features=None, columns
     return out
 
 
-def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record):
+def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_names, task_type, probability, balance, model_name, metric, voting_strictness, nFold, maxIter, tolerance, maxFeatures, save_intermediate, output_dir, inference_data_df, inference_score_df, verbose, random_seed, legacy_mode, record, curation_options=None, preprocess_options=None):
     
     # Full documentation: see fibe().
     
@@ -424,13 +459,11 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
 
         return weighted_features, dfw_local
     
-    # Data Curation : Added by Ankush Kesri
-    if data_cleaning == True:
+    # Data curation: FIBE 2 curate() (default) or the FIBE 1.0 data_curation() (legacy_mode); see below
+    curation_result = None
+    if data_cleaning == True and legacy_mode:
         feature_df, drop_log, mapping_list, imputation_log = data_curation(feature_df)
-    
-        # Saving log files
         log_files_generator(drop_log, mapping_list, imputation_log, output_dir)
-    
     
     # Checking and converting to DataFrame if the features are in numpy array format
     if type(feature_df) is np.ndarray:
@@ -508,6 +541,37 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
         if inference_data_df.shape[0] != inference_score_df.shape[0]:
             raise ValueError("Number of rows in the inference feature is not equal to the number of rows in inference score")
     
+    # Rows without a target cannot be used (never imputed)
+    no_target = score_df.iloc[:, 0].isna().to_numpy()
+    if no_target.any():
+        print(f"Leaving out {int(no_target.sum())} rows without a target value.")
+        record.setdefault('data_notes', []).append(f"{int(no_target.sum())} rows without a target left out")
+        feature_df = feature_df.loc[~no_target].reset_index(drop=True)
+        score_df = score_df.loc[~no_target].reset_index(drop=True)
+        if isinstance(fixed_features, (pd.DataFrame, np.ndarray)):
+            fixed_features = (fixed_features.loc[~no_target].reset_index(drop=True) if isinstance(fixed_features, pd.DataFrame)
+                              else fixed_features[~no_target])
+
+    if data_cleaning == True and not legacy_mode:
+        opts = dict(curation_options or {})
+        keep = list(opts.pop('keep', []) or [])
+        if isinstance(fixed_features, list):
+            keep += [f for f in fixed_features if f not in keep]
+        opts.setdefault('verbose', verbose)
+        curation_result = curate(feature_df, keep=keep, **opts)
+        feature_df = curation_result.data
+        if output_dir is not None:
+            curation_result.save(output_dir, name='curation')
+        record['curation'] = {'summary': curation_result.summary(),
+                              'n_input_columns': int(len(curation_result.report)),
+                              'n_kept': int(curation_result.data.shape[1]),
+                              'dropped': curation_result.report.loc[curation_result.report['action'] == 'dropped', ['feature', 'reason', 'detail']].to_dict(orient='records'),
+                              'settings': curation_result.settings,
+                              'files': 'curation_report.csv, curation_mappings.csv, curation_data.csv' if output_dir else None}
+        if inference_data_df is not None:
+            inference_data_df = pd.concat([apply_curation(inference_data_df, curation_result),
+                                           inference_data_df[[c for c in inference_data_df.columns if c not in curation_result.data.columns and c in keep]]], axis=1)
+
     if fixed_features is not None:
         if isinstance(fixed_features, list):
             for feature in fixed_features: 
@@ -528,6 +592,19 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
     else:
         specialist_features = []
             
+    # Models need numbers
+    non_numeric = [c for c in feature_df.columns if not pd.api.types.is_numeric_dtype(feature_df[c])]
+    if len(specialist_features) != 0:
+        non_numeric += [c for c in specialist_features.columns if not pd.api.types.is_numeric_dtype(specialist_features[c])]
+    if non_numeric:
+        raise ValueError(f"Non-numeric feature columns {non_numeric[:10]}{' ...' if len(non_numeric) > 10 else ''}: use data_cleaning=True to code them.")
+    if np.isinf(feature_df.to_numpy(dtype=float)).any():
+        feature_df = feature_df.replace([np.inf, -np.inf], np.nan)
+        print("Infinite values set to missing.")
+    if legacy_mode and (feature_df.isna().any().any() or (len(specialist_features) != 0 and specialist_features.isna().any().any())):
+        raise ValueError("Missing values in the features. legacy_mode=True does no in-fold imputation: use data_cleaning=True "
+                         "(FIBE 1.0 curation, imputes the whole table) or legacy_mode=False.")
+
     # Assigning a task type if None
     if task_type == None:
         task_type = 'regression'
@@ -626,11 +703,17 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
     else:
         _BINARY_LABELS = None
 
-    # Scaling (fitted inside each training fold) for every model unless legacy_mode. Trees are unaffected by scaling.
+    # In-fold preprocessing (FIBE 2 FoldPreprocessor) in front of every model unless legacy_mode: missing values ->
+    # training median (continuous) / mode (binary), then standard scaling of continuous columns. Learned on each
+    # training split only. Trees are unaffected by scaling.
     scale_features = not legacy_mode
-    model = _scaled(model, scale_features)
-    if probability == True:
-        model_infer = _scaled(model_infer, scale_features)
+    infold = {**INFOLD_DEFAULTS, **(preprocess_options or {})}
+    if scale_features:
+        all_cols = pd.concat([specialist_features, feature_df], axis=1) if len(specialist_features) != 0 else feature_df
+        preprocessor = make_preprocessor(preprocess_options, all_cols)
+        model = wrap_model(model, preprocessor)
+        if probability == True:
+            model_infer = wrap_model(model_infer, preprocessor)
     
     if voting_strictness == None:
         voting_strictness = 'weighted'  # Default 
@@ -693,7 +776,9 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
                                      'voting_strictness': voting_strictness, 'nFold': nFold, 'maxIter': maxIter, 'tolerance': tolerance,
                                      'maxFeatures': maxFeatures, 'random_seed': random_seed, 'random_seed_stage2': (random_seed + 1000) if (random_seed is not None and voting_strictness.startswith('2-stage')) else None,
                                      'cv_splitter': 'StratifiedKFold' if (task_type == 'classification' and not legacy_mode) else 'KFold',
-                                     'feature_scaling': 'StandardScaler inside each training fold' if scale_features else 'none',
+                                     'infold_preprocessing': (f"impute {infold['continuous_impute']} (continuous) / mode (binary), scaling {infold['scaling']} (continuous only), "
+                                                              f"indicators {infold['add_indicator']}; fitted on each training split") if scale_features else 'none',
+                                     'data_curation': ('FIBE 1.0 data_curation (legacy)' if legacy_mode else 'FIBE 2 curate()') if data_cleaning else 'none',
                                      'balance_applied_to': ('training folds and validation folds (legacy)' if legacy_mode else 'training folds only') if balance else 'not used',
                                      'model_object': repr(model)}
     target = score_df.iloc[:, 0]
@@ -702,15 +787,14 @@ def _fibe_impl(feature_df, score_df, data_cleaning, fixed_features, columns_name
     record['data'] = {'n_subjects': int(feature_df.shape[0]), 'n_candidate_features': int(feature_df.shape[1]),
                       'n_fixed_features': int(len(specialist_features.columns)) if len(specialist_features) != 0 else 0,
                       'candidate_features': list(map(str, feature_df.columns)),
-                      'n_missing_values': int(feature_df.isna().sum().sum())}
+                      'n_missing_values': int(feature_df.isna().sum().sum()),
+                      'notes': record.get('data_notes', [])}
     if task_type == 'classification':
         record['data']['class_counts'] = {str(k): int(v) for k, v in target.value_counts().sort_index().items()}
     else:
         record['data']['target_summary'] = {k: float(v) for k, v in target.describe().items()}
     if inference_data_df is not None:
         record['data']['n_additional_inference_subjects'] = int(inference_data_df.shape[0])
-    if data_cleaning:
-        record['data']['data_cleaning'] = 'data_curation() applied before selection; see its log files in output_dir'
     record['fold_feature_lists'] = {}
     record['voting_notes'] = []
     

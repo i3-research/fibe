@@ -10,6 +10,7 @@ Version 1.1 keeps FIBE's original algorithm and voting methods and fixes known e
 - **Correctness fixes, on by default:** class balancing is applied to training folds only (1.0 also resampled the validation folds). Classification folds are stratified. Features are standardised inside each training fold. `binaryROC` is now minimised (lower is better). `balance=True` is also honoured when the final models are fitted.
 - **Crash fixes:** `'best-fold'` voting, single-class folds with F1/binaryROC, consensus inference on an additional cohort, strict/loose/conditional voting with an additional cohort, `'AdaBoostSVC'` on scikit-learn ≥ 1.6, an empty vote, and backward elimination down to one feature. Fixed features are no longer added twice. 2-stage selection is now repeatable across Python sessions.
 - **New metrics:** `metric='balanced_accuracy'` (recommended for imbalanced outcomes) and `metric='RMSE'`.
+- **Data curation from FIBE 2:** `data_cleaning=True` now uses FIBE 2's `curate()`, with a full report of every decision. Missing values are imputed inside each training fold, not on the whole table, so features may contain missing values. Rows without an outcome are left out.
 - **Run log:** each run writes `fibe_run_log.txt` and `fibe_run_log.json` (all parameters with defaults filled in, package versions, data shape and class counts, every fold's feature list, vote counts, weights, final features, per-fold scores, and pooled accuracy, balanced accuracy, sensitivity, specificity, PPV, NPV, F1 and AUROC), plus `fibe_console.log`.
 - **`legacy_mode=True`** reproduces FIBE 1.0 results exactly. Use it to re-create published analyses. The original code is tagged `v1.0`.
 
@@ -75,7 +76,9 @@ final_features, subjectList, actualScore, predictedScore, validationPerformance,
 ### Optional Parameters
 
 #### Data Processing
-- **`data_cleaning`** (bool, default=False): If True, cleans the data including dropping invalid and imbalanced features, mapping categories to numeric values, imputing data with median/mean values.
+- **`data_cleaning`** (bool, default=False): If True, curates the raw feature table before selection with the FIBE 2 curation (`fibe_curation.curate`). Text codes, yes/no and 'unknown' values and categories are coded as numbers; ordered labels (Stage 1–3, none < mild < severe) keep their order. Features with > 40% missing values, binary features with a majority/minority ratio ≥ 10, and constant, date, free-text and duplicate columns are dropped. No feature is dropped for its relation to the outcome: the outcome is never used. Every decision is saved to `curation_report.csv` / `curation_mappings.csv` and summarised in the run log. Fixed features are never dropped. An additional inference cohort is coded with the discovery cohort's mappings. With `legacy_mode=True` the FIBE 1.0 `data_curation()` runs instead.
+- **`curation_options`** (dict, default=None): Extra arguments for `curate()`, e.g. `{'drop_features': ['studyID'], 'max_missing': 0.3, 'category_maps': {...}, 'combine_columns': {...}, 'drop_patterns': ['^20-']}`. See the docstring of `fibe_curation.curate`.
+- **`preprocess_options`** (dict, default=None): In-fold preprocessing, always on unless `legacy_mode=True`. Missing values become the training-fold median (continuous) or mode (binary). Continuous features are then standardised; binary features are not scaled. Everything is learned on each training split only. Options: `'continuous_impute'` (`'median'`/`'mean'`), `'scaling'` (`'standard'`/`'minmax'`/`None`), `'add_indicator'` (bool).
 - **`fixed_features`** (list or DataFrame, default=None): Predefined features that must stay in the feature set and the FIBE algorithm does not add or remove those. Must be either a List of names to select from `feature_df`, or DataFrame of features added separately to `feature_df`.
 - **`columns_names`** (list, default=None): Contains the names of the features. The algorithm returns the names of the selected features from this list. If not available, then the algorithm returns the column indexes of selected features.
 
@@ -151,6 +154,7 @@ numpy, pandas and scikit-learn (see `requirements.txt`). Tested with Python 3.13
 
 ## Tests
 - `python tests/smoke_test.py` runs every voting method and option on synthetic data.
+- `python tests/test_curation.py` checks data curation and in-fold imputation on a messy raw table.
 - `python tests/compare_v1.py <path-to-v1.0-checkout> .` checks that `legacy_mode=True` reproduces FIBE 1.0.
 
 ## Citation

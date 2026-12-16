@@ -23,6 +23,13 @@ The algorithm and all voting methods are unchanged. `legacy_mode=True` reproduce
 - `SVC(probability=True)` is deprecated in scikit-learn 1.9. It is replaced by `CalibratedClassifierCV(SVC(), ensemble=False)` there. `RandomForest` with `probability=True` now works.
 - Consensus majority vote works for any pair of class labels, not only 0/1.
 
+### Data curation (FIBE 2)
+- `data_cleaning=True` now runs `curate()` from FIBE 2.0.0 (`fibe_curation.py`, copied unchanged). Its rules use the feature table only, never the outcome. It codes text as numbers: yes/no, 'unknown' tokens, ordered labels kept in order, rare levels pooled. It reads messy numbers (decimal commas, units, '<0.1'). It drops features with > 40% missing values, binary features with majority/minority >= 10 (the 1.0 thresholds), and constant, date, free-text and duplicate columns. Every decision is saved to `curation_report.csv`, `curation_mappings.csv` and `curation_data.csv`, and summarised in the run log. Fixed features named in `fixed_features` are never dropped. Options are passed through `curation_options`.
+- No imputation on the whole table any more. `FoldPreprocessor` from FIBE 2 (`fibe_preprocessing.py`) sits in front of every model. It fills missing values with the training-fold median (continuous) or mode (binary) and standardises continuous features only, so 0/1 flags stay 0/1. It is learned on each training split. This replaces the plain StandardScaler of the first 1.1 draft. Options are passed through `preprocess_options`.
+- The additional inference cohort is coded with the discovery cohort's mappings (`apply_curation`). Unseen labels go to 'Other' where the discovery coding pooled levels, otherwise to missing.
+- Rows without an outcome value are left out (logged). Infinite values become missing. Non-numeric features without `data_cleaning` give a clear error.
+- `legacy_mode=True` keeps the 1.0 `data_curation()`. Two crashes in its log writer are fixed: continuous imputations were logged with 3 fields instead of 4, and there was no CSV fallback without openpyxl. The curated data are unchanged.
+
 ### Repeatability
 - 2-stage selection used `list(set(...))`, whose order changes between Python sessions (string hash seed) and changes stage-2 results. It is now order-preserving.
 - New `random_seed` argument (default 99, as before).
@@ -40,4 +47,3 @@ The algorithm and all voting methods are unchanged. `legacy_mode=True` reproduce
 ### Known limitations (unchanged)
 - Reported fold scores use the same outer folds that selected the features, so they are optimistic. A nested estimate needs an extra outer loop.
 - Ties in forward inclusion/backward elimination are broken by column order. Ties are common with Accuracy on small folds.
-- `data_cleaning=True` imputes on the whole dataset before cross-validation. To be replaced with the in-fold curation from FIBE 2.
