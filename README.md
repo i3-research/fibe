@@ -5,6 +5,14 @@ This algorithm performs nested cross-validation feature selection for both regre
 ## GitHub Repo
 https://github.com/i3-research/fibe
 
+## What's new in 1.1 (legacy maintenance release)
+Version 1.1 keeps FIBE's original algorithm and voting methods and fixes known errors. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+- **Correctness fixes, on by default:** class balancing is applied to training folds only (1.0 also resampled the validation folds). Classification folds are stratified. Features are standardised inside each training fold. `binaryROC` is now minimised (lower is better). `balance=True` is also honoured when the final models are fitted.
+- **Crash fixes:** `'best-fold'` voting, single-class folds with F1/binaryROC, consensus inference on an additional cohort, strict/loose/conditional voting with an additional cohort, `'AdaBoostSVC'` on scikit-learn ≥ 1.6, an empty vote, and backward elimination down to one feature. Fixed features are no longer added twice. 2-stage selection is now repeatable across Python sessions.
+- **New metrics:** `metric='balanced_accuracy'` (recommended for imbalanced outcomes) and `metric='RMSE'`.
+- **Run log:** each run writes `fibe_run_log.txt` and `fibe_run_log.json` (all parameters with defaults filled in, package versions, data shape and class counts, every fold's feature list, vote counts, weights, final features, per-fold scores, and pooled accuracy, balanced accuracy, sensitivity, specificity, PPV, NPV, F1 and AUROC), plus `fibe_console.log`.
+- **`legacy_mode=True`** reproduces FIBE 1.0 results exactly. Use it to re-create published analyses. The original code is tagged `v1.0`.
+
 ## Features
 
 ### Supported Models
@@ -13,7 +21,8 @@ https://github.com/i3-research/fibe
 
 ### Performance Metrics
 - **Regression**: Mean Absolute Error (MAE), Mean Absolute Percentage Error (MAPE)
-- **Classification**: Accuracy, F1-score, binaryROC
+- **Classification**: Accuracy, balanced_accuracy, F1-score, binaryROC
+- **Regression** also supports RMSE. Whatever metric drives selection, the run log reports a full set of metrics.
 
 ### Voting Strategies
 The algorithm provides eight voting strategies to select the final feature set from N outer fold selections:
@@ -82,8 +91,8 @@ final_features, subjectList, actualScore, predictedScore, validationPerformance,
 
 #### Performance Metrics
 - **`metric`** (str, default=None):
-  - For `'regression'` task: `'MAE'` or `'MAPE'`. Default is `'MAE'`.
-  - For `'classification'` task: `'Accuracy'`, `'F1-score'`, or `'binaryROC'`. Default is `'Accuracy'`.
+  - For `'regression'` task: `'MAE'`, `'MAPE'` or `'RMSE'` (lower is better). Default is `'MAE'`.
+  - For `'classification'` task: `'Accuracy'`, `'balanced_accuracy'`, `'F1-score'` (higher is better), or `'binaryROC'` (lower is better). Default is `'Accuracy'`. Use `'balanced_accuracy'` for imbalanced outcomes.
 
 #### Feature Selection Configuration
 - **`voting_strictness`** (str, default='weighted'): Choose from `'strict'`, `'loose'`, `'weighted'`, `'union'`, `'conditional'`, `'2-stage-selection-with-union'`, `'2-stage-selection-with-weighted-voting'`, `'2-stage-selection-with-stage2-weighted-voting'`, or `'best-fold'`. See [Voting Strategies](#voting-strategies) section for details.
@@ -98,6 +107,12 @@ final_features, subjectList, actualScore, predictedScore, validationPerformance,
 - **`inference_data_df`** (DataFrame/Array/List, default=None): Data for optional second inference cohort for prediction using the selected subset of features.
 - **`inference_score_df`** (DataFrame/Array/List, default=None): Scores for optional second inference cohort for prediction using the selected subset of features.
 - **`verbose`** (bool, default=True): Generates text for intermediate loss and selected feature list during iteration.
+- **`save_log`** (bool, default=True): Writes `fibe_run_log.txt` / `.json` to `output_dir`, or to `./fibe_runs/run_<timestamp>/` when `output_dir` is None.
+- **`log_console`** (bool, default=True): Also saves everything printed during the run to `fibe_console.log`.
+
+#### Reproducibility
+- **`random_seed`** (int, default=99): Seed for shuffling the cross-validation folds (stage 2 of 2-stage selection uses `random_seed + 1000`).
+- **`legacy_mode`** (bool, default=False): If True, reproduces FIBE 1.0 exactly: unstratified folds, validation folds balanced when `balance=True`, no scaling, and binaryROC maximised.
 
 ## Outputs
 
@@ -132,7 +147,11 @@ An example Python file `main.py` is included. It demonstrates:
 
 ## Required Packages
 
-Please refer to the `requirements.txt` file for all required dependencies.
+numpy, pandas and scikit-learn (see `requirements.txt`). Tested with Python 3.13, numpy 2.5, pandas 3.0 and scikit-learn 1.9.
+
+## Tests
+- `python tests/smoke_test.py` runs every voting method and option on synthetic data.
+- `python tests/compare_v1.py <path-to-v1.0-checkout> .` checks that `legacy_mode=True` reproduces FIBE 1.0.
 
 ## Citation
 

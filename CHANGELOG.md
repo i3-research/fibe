@@ -1,0 +1,43 @@
+# Changelog
+
+## 1.1.0 (2026-12) — legacy maintenance release
+The algorithm and all voting methods are unchanged. `legacy_mode=True` reproduces 1.0 exactly (checked with `tests/compare_v1.py`).
+
+### Correctness fixes (on by default; off with `legacy_mode=True`)
+- `balanceData` was applied to validation folds as well as training folds during selection and best-fold evaluation. Upsampled validation folds inflate and distort the scores. Now only training folds are balanced.
+- Classification uses `StratifiedKFold` (outer, inner and inference folds), so every fold keeps the class ratio.
+- Every model is wrapped in `Pipeline(StandardScaler, model)`, fitted inside each training fold. SVMs are scale-sensitive, and `MinMaxScaler` was imported but never used. Tree models are unaffected.
+- `binaryROC` (distance from the ideal ROC corner) was maximised because direction was set by task type. Now the metric's own direction is used everywhere (FI/BE and best-fold).
+- `inference()` and `inference_additional()` ignored `balance=True`. The training part is now balanced as during selection.
+
+### Crash fixes
+- `'best-fold'` voting crashed (`final_features` undefined): the call to `evaluate_features_across_folds` had been dropped.
+- F1-score and binaryROC crashed when a fold held one class. Class labels now come from the whole target.
+- `inference_additional` consensus path used undefined `df_val_s` and `probabilities`.
+- With an additional inference cohort, strict/loose/conditional voting iterated over a `Counter` of names (so over characters). The conditional-union branch passed `final_features` instead of `union_list`. Fixed features were prepended twice for weighted/union/2-stage/best-fold.
+- An empty vote set (possible with strict/loose/conditional) crashed inference. It now falls back to the most frequently selected feature(s), with a warning that is written to the log.
+- Backward elimination crashed (`np.max` of an empty list) once a list was reduced to one feature.
+- Forward inclusion could re-add an already selected feature once all candidates were in the list.
+- `AdaBoostSVC` crashed on scikit-learn ≥ 1.6 (`algorithm=` removed).
+- `score_df.nunique()[0]` crashed when the target was a pandas Series. Series targets are now accepted.
+- `SVC(probability=True)` is deprecated in scikit-learn 1.9. It is replaced by `CalibratedClassifierCV(SVC(), ensemble=False)` there. `RandomForest` with `probability=True` now works.
+- Consensus majority vote works for any pair of class labels, not only 0/1.
+
+### Repeatability
+- 2-stage selection used `list(set(...))`, whose order changes between Python sessions (string hash seed) and changes stage-2 results. It is now order-preserving.
+- New `random_seed` argument (default 99, as before).
+
+### Additions
+- `metric='balanced_accuracy'` (aliases `'Balanced Accuracy'`, `'BA'`) and `metric='RMSE'`.
+- Run log (`save_log=True` by default): `fibe_run_log.txt` and `fibe_run_log.json` record all parameters (defaults filled in), package versions, data shape and class counts, every fold's feature list (both stages), vote counts, feature weights, voting notes, final features, per-fold scores and pooled out-of-fold metrics (accuracy, balanced accuracy, sensitivity, specificity, PPV, NPV, F1, AUROC; MAE, RMSE, MAPE). `fibe_console.log` copies the console output.
+
+### Housekeeping
+- `main.py`: `load_boston` (removed in scikit-learn 1.2) replaced by `load_diabetes`; invalid `voting_strictness='both'` replaced.
+- `requirements.txt` listed an unrelated environment (torch 1.4, monai, an IQ_prediction git package). Now numpy, pandas, scikit-learn.
+- Removed `fibe_function_backup.py`, `__pycache__/` and `.ipynb_checkpoints/`; added `.gitignore`.
+- Not changed in this release: `fibe_training_only.py` and `fibe_mlp.py` (older variants, still carry the 1.0 issues).
+
+### Known limitations (unchanged)
+- Reported fold scores use the same outer folds that selected the features, so they are optimistic. A nested estimate needs an extra outer loop.
+- Ties in forward inclusion/backward elimination are broken by column order. Ties are common with Accuracy on small folds.
+- `data_cleaning=True` imputes on the whole dataset before cross-validation. To be replaced with the in-fold curation from FIBE 2.
