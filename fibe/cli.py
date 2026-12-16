@@ -105,6 +105,9 @@ def parser():
     r.add_argument('--no-resume', action='store_true', help='ignore checkpoints of an earlier, interrupted run')
     r.add_argument('--save-data', action='store_true', help='also save the analysed table (data_used.csv)')
     r.add_argument('--no-model', action='store_true', help='do not save model_final.joblib')
+    r.add_argument('--eval-repeats', type=int, default=1, help='new partitions to score the final set on (1; 0 = off)')
+    r.add_argument('--eval-seed', type=int, help='seed of the first new partition (default seed + 2000)')
+    r.add_argument('--no-console-log', action='store_true', help='do not write fibe_console.log')
     r.add_argument('-v', '--verbose', type=int, default=1)
 
     q = sub.add_parser('pool', help='pool saved runs (folders written by run)')
@@ -232,7 +235,8 @@ def main(argv=None):
                             class_weight=None if a.no_class_weight else 'auto', preprocess=pre, k_rule=a.k_rule,
                             k=a.k, patience=a.patience, probability=a.probability, external_features=ext_X,
                             external_target=ext_y, output_dir=out, resume=not a.no_resume,
-                            save_model=not a.no_model, save_data=a.save_data, verbose=a.verbose)
+                            save_model=not a.no_model, save_data=a.save_data, verbose=a.verbose,
+                            eval_repeats=a.eval_repeats, eval_seed=a.eval_seed, log_console=not a.no_console_log)
             runs.append(res)
         if len(runs) > 1:
             pooled = pooling.pool_runs(runs)

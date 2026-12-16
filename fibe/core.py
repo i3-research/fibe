@@ -3,6 +3,7 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import sys
 import time
 import warnings
 
@@ -59,6 +60,7 @@ class FibeResult:
     external          external-cohort predictions and scores, if given
     preprocessing_log features dropped before selection, rows without a target, target coding
     run_info          versions, start / end time, run time, data fingerprint, sizes
+    resampled_performance  final set scored on eval_repeats new partitions (one row per partition, with its seed)
     settings          every setting used (enough to rerun or re-score)
     """
 
@@ -124,6 +126,13 @@ class FibeResult:
                  f"Final features ({len(self.features)}): {self.features}"]
         if perf:
             lines.append(f"Out-of-fold performance (same folds as selection, optimistic): {perf}")
+        rs = getattr(self, 'resampled_performance', None)
+        if rs is not None and len(rs):
+            seeds = rs['seed'].tolist()
+            seed_txt = f"seed {seeds[0]}" if len(seeds) == 1 else f"seeds {seeds[0]}-{seeds[-1]}"
+            rp = ', '.join(f"{m} {rs[m].mean():.3f}" + (f" (sd {rs[m].std(ddof=1):.3f})" if len(rs) > 1 else '')
+                           for m in main if m in rs)
+            lines.append(f"Performance on {len(rs)} new partition(s) not used for selection ({seed_txt}): {rp}")
         if self.external is not None and self.external.get('scores'):
             s = self.external['scores']
             lines.append('External cohort: ' + ', '.join(f'{k} {v:.3f}' for k, v in s.items() if k != 'fibe_metric'))
@@ -163,14 +172,15 @@ class FibeResult:
                   'performance': pd.DataFrame(self.performance).T if self.performance else None,
                   'fold_scores': self.fold_scores, 'predictions': self.predictions, 'folds': self.folds,
                   'topk_predictions': self.topk_predictions, 'search_trace': self.search_trace,
-                  'external_predictions': self.external['predictions'] if self.external else None}
+                  'external_predictions': self.external['predictions'] if self.external else None,
+                  'resampled_performance': getattr(self, 'resampled_performance', None)}
         for name, t in tables.items():
             if t is not None:
                 t.to_csv(j(f'{name}.csv'), index=(name == 'performance'))
         try:
             with pd.ExcelWriter(j('results.xlsx')) as xw:
-                for name in ('ranking', 'topk', 'forward_path', 'performance', 'fold_scores', 'predictions',
-                             'external_predictions', 'search_trace'):
+                for name in ('ranking', 'topk', 'forward_path', 'performance', 'resampled_performance', 'fold_scores',
+                             'predictions', 'external_predictions', 'search_trace'):
                     t = tables[name]
                     if t is not None and len(t) < 1_000_000:
                         t.to_excel(xw, sheet_name=name[:31], index=(name == 'performance'))
@@ -482,7 +492,7 @@ def fibe(feature_df, score_df, *, task_type=None, model_name=None, metric=None, 
          k_rule='forward', k=None, gain_metric=None, min_gain=0.0, patience=3, max_features=None, tol=0.02,
          normalisation='length', probability=False, external_features=None, external_target=None,
          feature_names=None, output_dir=None, resume=True, save_model=True, save_data=False, verbose=1,
-         **removed):
+         eval_repeats=1, eval_seed=None, log_console=True, **removed):
     """Select a stable, small feature set by nested cross-validated FI/BE and stability-rank voting.
 
     Data
@@ -521,6 +531,13 @@ def fibe(feature_df, score_df, *, task_type=None, model_name=None, metric=None, 
       save_model        with output_dir: also save the final model fitted on all rows (model_final.joblib).
       save_data         with output_dir: also save the analysed table as data_used.csv (off: patient data).
       verbose           0 silent, 1 progress (default), 2 every FI/BE step.
+      log_console       with output_dir: also copy everything printed during the run to fibe_console.log (default True).
+    Reported performance
+      eval_repeats      score the final set on this many NEW partitions that played no part in the selection
+                        (default 1; 0 = off). Saved as resampled_performance.csv with the seed of each partition,
+                        and shown in summary.txt next to the (optimistic) selection-fold performance.
+      eval_seed         seed of the first new partition (default random_seed + 2000; then +1, +2, ...).
+                        All rows were still used for selection, so this is not a nested estimate.
 
     Returns a FibeResult (see its docstring); result.features is the final feature list.
     """
@@ -534,6 +551,41 @@ def fibe(feature_df, score_df, *, task_type=None, model_name=None, metric=None, 
     for key in removed:
         raise TypeError(f"fibe() got an argument removed in FIBE 2: '{key}'. " + _REMOVED.get(key, ''))
 
+    console = None
+    if output_dir and log_console:
+        os.makedirs(output_dir, exist_ok=True)
+        console = open(os.path.join(output_dir, 'fibe_console.log'), 'a', encoding='utf-8')
+        console.write(f"\n===== fibe() started {_dt.datetime.now().isoformat(timespec='seconds')} =====\n")
+        old_stdout, sys.stdout = sys.stdout, _Tee(sys.stdout, console)
+    try:
+        return _fibe_run(feature_df, score_df, task_type, model_name, metric, fixed_features, nFold, maxIter,
+                         tolerance, maxFeatures, random_seed, stratify, class_weight, balance, preprocess, k_rule, k,
+                         gain_metric, min_gain, patience, max_features, tol, normalisation, probability,
+                         external_features, external_target, feature_names, output_dir, resume, save_model,
+                         save_data, verbose, eval_repeats, eval_seed)
+    finally:
+        if console is not None:
+            sys.stdout = old_stdout
+            console.close()
+
+
+class _Tee:
+    def __init__(self, stream, fh):
+        self.stream, self.fh = stream, fh
+
+    def write(self, txt):
+        self.stream.write(txt)
+        self.fh.write(txt)
+
+    def flush(self):
+        self.stream.flush()
+        self.fh.flush()
+
+
+def _fibe_run(feature_df, score_df, task_type, model_name, metric, fixed_features, nFold, maxIter, tolerance,
+              maxFeatures, random_seed, stratify, class_weight, balance, preprocess, k_rule, k, gain_metric, min_gain,
+              patience, max_features, tol, normalisation, probability, external_features, external_target,
+              feature_names, output_dir, resume, save_model, save_data, verbose, eval_repeats, eval_seed):
     t0 = time.time()
     log = (lambda level, msg: print(msg, flush=True) if verbose >= level else None)
     y_probe = _as_series(score_df, _as_frame(feature_df, feature_names).index)
@@ -557,6 +609,14 @@ def fibe(feature_df, score_df, *, task_type=None, model_name=None, metric=None, 
                                              balance=s['balance'], log=log, checkpoint=checkpoint)
     ranking, topk, k_sel, selected, path = _vote(ctx, fold_lists, s, log)
     final = ctx.evaluate(selected, probability=s['probability'])
+
+    # Reported performance on new partitions (not used for selection); seeds are kept
+    s['eval_repeats'] = int(eval_repeats or 0)
+    s['eval_seed'] = (s['random_seed'] + 2000 if eval_seed is None else int(eval_seed)) if s['eval_repeats'] else None
+    resampled = None
+    if s['eval_repeats']:
+        per, summ = ctx.evaluate_resampled(selected, s['eval_repeats'], s['eval_seed'])
+        resampled = per
 
     external = None
     if ext is not None:
@@ -582,7 +642,8 @@ def fibe(feature_df, score_df, *, task_type=None, model_name=None, metric=None, 
                         ranking=ranking, topk=topk, topk_predictions=_topk_predictions(ctx, ranking['feature'].tolist()),
                         forward_path=path, k=k_sel, performance=_performance(final),
                         fold_scores=final['fold_scores'], predictions=final['predictions'], external=external,
-                        preprocessing_log=prep_log, run_info=run_info, settings=s, task=s['task_type'], _ctx=ctx)
+                        preprocessing_log=prep_log, run_info=run_info, settings=s, task=s['task_type'], _ctx=ctx,
+                        resampled_performance=resampled)
     log(1, result.summary())
     if output_dir:
         result.save(output_dir, save_model=save_model, save_data=save_data)
@@ -635,4 +696,5 @@ def load_run(folder, feature_df=None, score_df=None):
                       performance=(perf.set_index(perf.columns[0]).T.to_dict() if perf is not None else None),
                       fold_scores=_read_csv(folder, 'fold_scores'), predictions=_read_csv(folder, 'predictions'),
                       external=None, preprocessing_log=js('preprocessing_log.json'), run_info=run_info,
-                      settings=s, task=s['task_type'], _ctx=ctx)
+                      settings=s, task=s['task_type'], _ctx=ctx,
+                      resampled_performance=_read_csv(folder, 'resampled_performance'))

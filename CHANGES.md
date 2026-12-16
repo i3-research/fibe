@@ -1,5 +1,11 @@
 # Changes
 
+## 2.0.1 (December 2026)
+
+* `fibe()` scores the final set on new partitions that played no part in the selection. `eval_repeats` defaults to 1 (0 = off), and `eval_seed` defaults to `random_seed + 2000`, the same as FIBE 1.1. The result is `resampled_performance` / `resampled_performance.csv`, one row per partition with its seed. `summary.txt` shows it next to the selection-fold performance, and `load_run()` reads it back. Selection is unchanged: `tests/test_reference.py` still matches the development version exactly.
+* `fibe_console.log` in `output_dir` keeps everything printed during the run (`log_console=True`; `--no-console-log`).
+* Command line: `--eval-repeats`, `--eval-seed`, `--no-console-log`.
+
 ## 2.0.0 (December 2026)
 
 FIBE 2 is a restructured release of the development version used for the HIE outcome study (lab dev branch,

@@ -192,6 +192,9 @@ For Bayley-III regression (cognitive / language / motor) the forward rule gave 6
 | `save_model` | True | Also save the final set fitted on all rows (`model_final.joblib`) |
 | `save_data` | False | Also save the analysed table (`data_used.csv`) |
 | `verbose` | 1 | 0 silent, 1 progress, 2 every FI/BE step |
+| `log_console` | True | With `output_dir`: also copy everything printed to `fibe_console.log` |
+| `eval_repeats` | 1 | Score the final set on this many new partitions that played no part in the selection (0 = off) |
+| `eval_seed` | `random_seed + 2000` | Seed of the first new partition (then +1, +2, ...); saved with each result |
 
 ## 5. Results and saved files
 
@@ -221,7 +224,9 @@ later:
 
 | File | Content |
 |---|---|
-| `summary.txt` | Settings, k, final features, performance, run time |
+| `summary.txt` | Settings, k, final features, performance (selection folds and new partitions, with their seeds), run time |
+| `fibe_console.log` | Everything printed during the run (appended if the folder is reused) |
+| `resampled_performance.csv` | The final set on `eval_repeats` new partitions: one row per partition with its `seed` |
 | `results.xlsx` | The main tables as sheets |
 | `settings.json`, `run_info.json` | Every setting; versions, times, data fingerprint |
 | `fold_lists.json`, `search_trace.csv`, `folds.csv` | FI/BE result, the full search history, fold of each subject |
