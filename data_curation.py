@@ -198,7 +198,7 @@ def data_curation(feature_df, unknown_value = 'unknown', keyword = None, thrs1 =
       if missing_before > 0:
         median_val = feature_df[col].median()
         feature_df[col] = feature_df[col].fillna(median_val)
-        imputation_log.append([col, 'continuous', median_val])
+        imputation_log.append([col, 'continuous', median_val, missing_before])   # 1.1: count added (log writer expects 4 fields)
 
     elif feature_type == 'categorical':
       unique_cats = feature_df[col].dropna().unique()
@@ -219,6 +219,14 @@ def data_curation(feature_df, unknown_value = 'unknown', keyword = None, thrs1 =
 
 
 
+def _save_table(df, path):
+  # 1.1: fall back to CSV when openpyxl is not installed
+  try:
+    df.to_excel(path, index = False)
+  except ImportError:
+    df.to_csv(path[:-5] + '.csv', index = False)
+
+
 def log_files_generator(drop_log, mapping_list, imputation_log, output_dir):
   '''
   Checks if output_dir was provided by user in fibe function
@@ -227,13 +235,13 @@ def log_files_generator(drop_log, mapping_list, imputation_log, output_dir):
 
   if output_dir == None:
     dropped_features_log = pd.DataFrame(list(drop_log.items()), columns=['Feature', 'Reason for dropping'])
-    dropped_features_log.to_excel('dropped_features_log.xlsx', index = False)
+    _save_table(dropped_features_log, 'dropped_features_log.xlsx')
 
     mapping_list_df = pd.DataFrame(mapping_list, columns = ['Feature', 'Old', 'Mapped'])
-    mapping_list_df.to_excel('mapping_list.xlsx', index = False)
+    _save_table(mapping_list_df, 'mapping_list.xlsx')
 
     imputation_log_df = pd.DataFrame(imputation_log, columns = ['Feature', 'Type', 'Imputation Value', 'Imputation Count'])
-    imputation_log_df.to_excel('imputation_log.xlsx', index = False)
+    _save_table(imputation_log_df, 'imputation_log.xlsx')
 
   else:
     if not output_dir.endswith('/'):
@@ -241,12 +249,12 @@ def log_files_generator(drop_log, mapping_list, imputation_log, output_dir):
 
     dropped_features_log = pd.DataFrame(list(drop_log.items()), columns=['Feature', 'Reason for dropping'])
     dropped_features_log_file_path = f"{output_dir}dropped_features_log.xlsx"
-    dropped_features_log.to_excel(dropped_features_log_file_path, index = False)
+    _save_table(dropped_features_log, dropped_features_log_file_path)
 
     mapping_list_df = pd.DataFrame(mapping_list, columns = ['Feature', 'Old', 'Mapped'])
     mapping_list_file_path = f"{output_dir}mapping_list.xlsx"
-    mapping_list_df.to_excel(mapping_list_file_path, index = False)
+    _save_table(mapping_list_df, mapping_list_file_path)
 
     imputation_log_df = pd.DataFrame(imputation_log, columns = ['Feature', 'Type', 'Imputation Value', 'Imputation Count'])
     imputation_log_file_path = f"{output_dir}imputation_log.xlsx"
-    imputation_log_df.to_excel(imputation_log_file_path, index = False)
+    _save_table(imputation_log_df, imputation_log_file_path)
